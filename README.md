@@ -3,7 +3,7 @@
 > **Fork Notice:** This fork of [jesdga95/basalt](https://github.com/jesdga95/basalt) adds **K/V-Decoupled Dual-PLE** support for `qwen4exp` (`Qwen4-35B-A3B`) using a Qwen 3.8 `Q8_0` N-gram table (`dual_ple/table`), a `DPS2` `.bin` / `.safetensors` SwiGLU-4096 aligner (`dual_ple/aligner`), and GPU `W_v` cosine gating (`wv_cos_gate`).
 >
 > - **Prebuilt Release:** [dual-ple-v1.0](https://github.com/marekoth/Qwen4-Dual-PLE-Basalt/releases/tag/dual-ple-v1.0) (`basalt-dual-ple-linux-x64-sm120.tar.gz`)
-> - **HF Aligner & Colab Scripts:** [turtle0001/Qwen4-35B-A3B-Dual-PLE-NVFP4](https://huggingface.co/turtle0001/Qwen4-35B-A3B-Dual-PLE-NVFP4)
+> - **Hugging Face Model & Aligner:** [turtle0001/Qwen4-35B-A3B-Dual-PLE-NVFP4](https://huggingface.co/turtle0001/Qwen4-35B-A3B-Dual-PLE-NVFP4)
 
 ### Dual-PLE Requirements & Setup
 - **GPU (Prebuilt):** NVIDIA Blackwell (`sm_120`, RTX 50 series). For other CUDA architectures, build from source with `-DBASALT_CUDA_CC="..."`.
