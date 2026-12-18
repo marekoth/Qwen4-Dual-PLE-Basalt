@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/kernels/dual_ple.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
@@ -35,9 +36,13 @@ int vision(Context& context) {
         }
     }
     basalt::kernels::PleTable ple_table;
+    basalt::kernels::DualPleState dual_ple_state;
     std::vector<float> ple_emb_host((size_t) basalt::kernels::ple_n_embd());
+    std::vector<float> dual_ple_emb_host((size_t) basalt::kernels::DualPleState::kDim);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
+    float* dual_ple_emb_dev = nullptr;
+    void* dual_ple_scratch = nullptr;
     if (has_ple) {
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
@@ -142,6 +147,26 @@ int vision(Context& context) {
         }
         ss.ple.emb_dev = ple_emb_dev;
         ss.ple.scratch = ple_scratch;
+        if (context.srcs != nullptr && context.model_file != nullptr &&
+            !context.srcs->dual_ple_table.empty() && !context.srcs->dual_ple_aligner.empty()) {
+            if (!basalt::kernels::dual_ple_load(context.srcs->dual_ple_table, context.srcs->dual_ple_aligner,
+                                                context.model_file->meta(), dual_ple_state, err)) {
+                basalt::log::error("basalt generate", "%s", err.c_str());
+                return 1;
+            }
+            if (dual_ple_state.enabled()) {
+                if (cudaMalloc((void**) &dual_ple_emb_dev, (size_t) basalt::kernels::DualPleState::kDim * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc(&dual_ple_scratch, basalt::kernels::dual_ple_decode_scratch_bytes()) != cudaSuccess) {
+                    basalt::log::error("basalt generate", "the Dual-PLE buffers failed");
+                    return 1;
+                }
+                ss.ple.dual_ple = &dual_ple_state;
+                ss.ple.dual_emb_host = dual_ple_emb_host.data();
+                ss.ple.dual_emb_dev = dual_ple_emb_dev;
+                ss.ple.dual_scratch = dual_ple_scratch;
+                ss.ple.w.dual_ple = &dual_ple_state;
+            }
+        }
     }
 
     // ---- --vision: the image encoder's weights staged in pinned host memory, its stream and product handle made,

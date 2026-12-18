@@ -12,6 +12,7 @@
 //
 // ple_value is the single-token BF16/F32 MMVF, and the post-projection arithmetic is `native_ple_postops`.
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/dual_ple.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -156,6 +157,9 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);
     }
     bf16_gemv_fp32_mmvf(emb, w.value_bf16, d_value, n_embd, n_embd, stream);
+    if (w.dual_ple != nullptr && w.dual_ple->enabled() && w.dual_emb != nullptr && w.dual_scratch != nullptr) {
+        dual_ple_apply_decode(*w.dual_ple, w.value_bf16, w.dual_emb, d_value, w.dual_scratch, stream);
+    }
 
     // The key norm has a distinct destination; temporary query storage is reused for the normalized gated values
     // after the gate consumes it.

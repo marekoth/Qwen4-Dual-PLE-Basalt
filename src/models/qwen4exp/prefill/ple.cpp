@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/dual_ple.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
@@ -62,20 +63,19 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
     // (a pinned buffer only: a pageable copy stages through the host)
     side = side && m.ple_go != nullptr && m.ple_pageable[ple_buf].empty();
     cudaStream_t const up = side ? m.copy : m.cs;
-    const size_t bytes = (size_t) T * N * sizeof(float);
-    const auto check = [&](cudaError_t status, const char* step) {
-        if (status == cudaSuccess) return true;
-        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(status) +
-              " (" + step + ", chunk at " + std::to_string(c0) + ", " + std::to_string(bytes) + " bytes)";
+    if ((side && (cudaEventRecord(m.ple_go, m.cs) != cudaSuccess || cudaStreamWaitEvent(m.copy, m.ple_go) != cudaSuccess)) ||
+        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, up) !=
+            cudaSuccess ||
+        cudaEventRecord(m.ple_copied[ple_buf], up) != cudaSuccess) {
+        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
-    };
-    if (side && (!check(cudaEventRecord(m.ple_go, m.cs), "record start") ||
-                 !check(cudaStreamWaitEvent(m.copy, m.ple_go), "wait for start"))) return false;
-    if (!check(cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, up), "copy") ||
-        !check(cudaEventRecord(m.ple_copied[ple_buf], up), "record completion")) return false;
+    }
     if (c0 + T < n) {
         // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
-        if (!check(cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]), "wait for previous buffer")) return false;
+        if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
+            err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
         ple_next = std::async(std::launch::async, [&run = run, c1 = c0 + T, b = ple_buf ^ 1] {
             return run.ple_gather(c1, b, run.ple_next_err);
         });
@@ -123,8 +123,9 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
     // the PLE block works on the FP32 rows
     r_widen(m.Rb, T * D, m.cs);
     const bool ok = ple_rows();
+    if (!ok) return false;
     r_narrow(m.Rb, T * D, m.cs);
-    return ok;
+    return true;
 }
 
 bool Prefill::Run::Chunk::ple_rows() {
@@ -155,6 +156,45 @@ bool Prefill::Run::Chunk::ple_rows() {
                 to_bf16(emb, e16, nb * N, m.cs);
             }
             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+            if (pw.dual_ple != nullptr && pw.dual_ple->enabled()) {
+                const int64_t tok0 = c0 + s0;
+                std::vector<int32_t> d_toks((size_t) nb);
+                for (int64_t t = 0; t < nb; ++t) d_toks[(size_t) t] = (int32_t) run.tokens[tok0 + t];
+                auto prev_at = [&](int64_t i) -> int32_t {
+                    return i < 2 ? run.prev0[i] : (int32_t) run.tokens[i - 2];
+                };
+                const int sub_max = std::min((int) nb, 512);
+                std::vector<float> d_emb_h((size_t) sub_max * N);
+                float* d_emb_dev = nullptr;
+                void* d_sc = nullptr;
+                const uint64_t sc_bytes = basalt::kernels::dual_ple_batch_scratch_bytes(sub_max);
+                if (cudaMalloc((void**) &d_emb_dev, (size_t) sub_max * N * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc(&d_sc, sc_bytes) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (d_emb_dev) cudaFree(d_emb_dev);
+                    err = "prefill Dual-PLE: out of device memory";
+                    return false;
+                }
+                for (int64_t off = 0; off < nb; off += sub_max) {
+                    const int sub = (int) std::min<int64_t>(sub_max, nb - off);
+                    const int32_t d_prev[2] = {prev_at(tok0 + off), prev_at(tok0 + off + 1)};
+                    std::string derr;
+                    if (!basalt::kernels::dual_ple_gather_to_device(
+                            *pw.dual_ple, d_toks.data() + off, d_prev, sub,
+                            d_emb_h.data(), d_emb_dev, m.cs, derr)) {
+                        cudaFree(d_emb_dev);
+                        cudaFree(d_sc);
+                        err = "prefill Dual-PLE: " + derr;
+                        return false;
+                    }
+                    basalt::kernels::dual_ple_apply_batch(
+                        *pw.dual_ple, m.gemm, pw.value_bf16, d_emb_dev, val + off * N,
+                        sub, d_sc, m.cs);
+                }
+                cudaStreamSynchronize((cudaStream_t) m.cs);
+                cudaFree(d_emb_dev);
+                cudaFree(d_sc);
+            }
             try {
                 basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }

@@ -5,6 +5,7 @@
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/dual_ple.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/on_device.hpp"
@@ -141,6 +142,7 @@ Verifier::~Verifier() {
     for (auto& kv : commit_gm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     if (arena_b_) cudaFree(arena_b_);
+    if (logit_bias_device_) cudaFree(logit_bias_device_);
     if (row_bias_device_) cudaFree(row_bias_device_);
     if (row_mask_device_) cudaFree(row_mask_device_);
     if (lp_buf_) cudaFree(lp_buf_);
@@ -187,7 +189,7 @@ Verifier::~Verifier() {
         cudaFree(tally_);
     }
     if (arena_) cudaFree(arena_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_dual_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -288,6 +290,8 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     hist_snap_ = b.take<float>(T * HS);
     ple_win_ = b.take<float>(2 * T * HC * N);
     ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
+    d_dual_ple_ = b.take<float>(T * 2048);
+    d_dual_scratch_ = b.take<uint8_t>(basalt::kernels::dual_ple_batch_scratch_bytes((int) T));
     ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
     {
         const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -392,6 +396,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
               mapped(64, (void**) &h_pend_, (void**) &m_pend_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
+              mapped(T * 2048 * 4, (void**) &h_dual_ple_, (void**) &m_dual_ple_) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
               mapped(T * 4 + 16, (void**) &h_q_, (void**) &m_q_) &&
               mapped(T * 4 + 16, (void**) &h_qp_, (void**) &m_qp_) &&
@@ -510,14 +515,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                          ? basalt::kernels::kMidChainMaxT : 4;
         gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
         mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
-        // the mid chain's kernels for this stage's GDN projection types, loaded here: outside any capture, and only those
-        for (int64_t l = lb_; l < le_; ++l) {
-            if (is_qsa_layer(g, l)) continue;
-            const LayerView v(wt, l);
-            const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"), *wout = v.get("ssm_out.weight");
-            if (wqkv != nullptr && wg != nullptr && wout != nullptr && wqkv->native_data && wg->native_data && wout->native_data)
-                basalt::kernels::mid_chain_ready((int) g.n_embd, wqkv->native_type, wg->native_type, wout->native_type);
-        }
     }
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||
         cudaStreamCreateWithFlags(&lz_s_, cudaStreamNonBlocking) != cudaSuccess ||

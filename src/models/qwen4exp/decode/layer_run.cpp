@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/kernels/dual_ple.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
@@ -436,7 +437,11 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
         // so reading and writing `R` at the same index is well-defined.
         po.result = bb.R;
         try {
-            basalt::kernels::ple_block(ple->emb_dev, bb.R, ple->hist, ple->w, po, ple->scratch, stream);
+            basalt::kernels::PleWeights w_use = ple->w;
+            w_use.dual_ple = ple->dual_ple;
+            w_use.dual_emb = ple->dual_emb_dev;
+            w_use.dual_scratch = ple->dual_scratch;
+            basalt::kernels::ple_block(ple->emb_dev, bb.R, ple->hist, w_use, po, ple->scratch, stream);
         } catch (const std::exception& error) {
             err = std::string("block_layer_pre PLE: ") + error.what();
             return false;
@@ -533,6 +538,12 @@ bool ple_finish_token(const PleRun& p, void* stream, std::string& err) {
                         cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
         err = "ple_finish_token: the row upload failed";
         return false;
+    }
+    if (p.dual_ple != nullptr && p.dual_ple->enabled() && p.dual_emb_host != nullptr && p.dual_emb_dev != nullptr) {
+        if (!basalt::kernels::dual_ple_gather_to_device(*p.dual_ple, p.token, p.prev, 1,
+                                                        p.dual_emb_host, p.dual_emb_dev, stream, err)) {
+            return false;
+        }
     }
     return true;
 }

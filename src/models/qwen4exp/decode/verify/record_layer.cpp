@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+#include "basalt/models/qwen4exp/kernels/dual_ple.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -105,7 +106,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         PleWindowArgs pa;
         pa.R = Rt(0); pa.block_out = v_.bo_; pa.inject = v_.inj2_;
         pa.key = ple_side ? v_.ple_key_ : v_.xn_;
-        pa.value = ple_side ? v_.ple_val_ : v_.z_;
+        float* val_ptr = ple_side ? v_.ple_val_ : v_.z_;
+        if (ss.ple.w.dual_ple != nullptr && ss.ple.w.dual_ple->enabled()) {
+            copy_from_mapped(v_.d_dual_ple_, v_.m_dual_ple_, (int64_t) T * 2048, cs);
+            basalt::kernels::dual_ple_apply_multi(*ss.ple.w.dual_ple, ss.ple.w.value_bf16,
+                                                  v_.d_dual_ple_, val_ptr, n, v_.d_dual_scratch_, cs);
+        }
+        pa.value = val_ptr;
         pa.history = v_.batch_rec_ ? v_.ple_work_ : ss.ple.hist; pa.segs = v_.batch_rec_ ? v_.segb_ : nullptr;
         pa.hist_snap = v_.hist_snap_; pa.scratch = v_.ple_win_; pa.T = n;
         try {
@@ -242,7 +249,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // trained on
     for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
         if (v_.df_layers_[k] + 1 == l)
-            copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.mixed_, N, n, cs);
+            cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
+                              (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;

@@ -57,6 +57,11 @@ struct PleWeights {
     /// The IQ model files keep `ple_key` in BF16 ([n_embd, hc_dim], `w[o*n_embd+i]`); when set it
     /// replaces both key paths above.
     const uint16_t* key_bf16 = nullptr;
+
+    /// Optional Dual-PLE (Qwen3.8 Q8_0 table + SwiGLU-4096 aligner + W_v cos gate).
+    const struct DualPleState* dual_ple = nullptr;
+    const float* dual_emb = nullptr;
+    void* dual_scratch = nullptr;
 };
 
 /// Everything the block produces, in the order the oracle writes it.  Any pointer may be

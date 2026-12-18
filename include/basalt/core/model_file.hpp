@@ -27,13 +27,11 @@
 
 namespace basalt::core {
 
-/// A byte range of a file.  `bytes == 0` means to the end of the file.  A range whose bytes were read and checked
-/// before (`held`) answers from them, so every reader sees the same bytes whatever the file holds later.
+/// A byte range of a file.  `bytes == 0` means to the end of the file.
 struct FileRange {
     std::string path;
     uint64_t offset = 0;
     uint64_t bytes = 0;
-    std::shared_ptr<const std::vector<uint8_t>> held;   ///< the whole range's bytes, when read once up front
 
     FileRange() = default;
     explicit FileRange(std::string p, uint64_t off = 0, uint64_t n = 0) : path(std::move(p)), offset(off), bytes(n) {}
@@ -130,6 +128,8 @@ struct ModelSources {
     FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
     FileRange dflash2;   ///< a block drafter's safetensors, stored whole (meta.dflash2 maps it)
     FileRange dmtp;      ///< the DMTP block drafter's safetensors, stored whole (meta.dmtp maps it)
+    FileRange dual_ple_table;   ///< Dual-PLE Q8_0 n-gram table (`dual_ple/table`)
+    FileRange dual_ple_aligner; ///< Dual-PLE SwiGLU-4096 aligner (`dual_ple/aligner`)
     /// The vision projector GGUF (`vision/mmproj`), opened in place by the image encoders.
     FileRange vision;
     /// The file that serves the source GGUF tensors and metadata when they come from a .basalt (`--model`; the part that
